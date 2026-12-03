@@ -1,5 +1,6 @@
 package com.whisperonnx;
 
+import static android.speech.SpeechRecognizer.ERROR_AUDIO;
 import static android.speech.SpeechRecognizer.ERROR_CLIENT;
 import static android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS;
 import static android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT;
@@ -9,6 +10,7 @@ import static com.whisperonnx.voice_translation.neural_networks.voice.Recognizer
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.media.AudioFormat;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -29,6 +31,8 @@ import com.whisperonnx.asr.Recorder;
 import com.whisperonnx.asr.Whisper;
 import com.whisperonnx.asr.WhisperResult;
 import com.whisperonnx.utils.HapticFeedback;
+
+import java.io.IOException;
 import java.util.ArrayList;
 
 public class WhisperRecognitionService extends RecognitionService {
@@ -44,18 +48,17 @@ public class WhisperRecognitionService extends RecognitionService {
     protected void onStartListening(Intent recognizerIntent, Callback callback) {
         speechStarted = false;
         String targetLang = recognizerIntent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE);
-        ParcelFileDescriptor audioExtra = recognizerIntent.getParcelableExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE);
-        if (audioExtra != null) {
-            Log.w(TAG, "EXTRA_AUDIO_SOURCE not supported");
+        // Optional: the caller records itself and streams the audio to us
+        ParcelFileDescriptor audioSource = recognizerIntent.getParcelableExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE);
+        if (audioSource != null && !isSupportedAudioSourceFormat(recognizerIntent)) {
+            Log.w(TAG, "EXTRA_AUDIO_SOURCE format not supported, expected 16 kHz mono PCM 16 bit");
+            closeQuietly(audioSource);
             try {
-                callback.error(SpeechRecognizer.ERROR_CLIENT); // or define a custom error code
-                new Handler(Looper.getMainLooper()).post(() ->
-                        Toast.makeText(this, "EXTRA_AUDIO_SOURCE not supported", Toast.LENGTH_SHORT).show()
-                );
+                callback.error(ERROR_AUDIO);
             } catch (RemoteException e) {
                 throw new RuntimeException(e);
             }
-            return; // Stop further processing
+            return;
         }
 
         sp = PreferenceManager.getDefaultSharedPreferences(this);
@@ -69,7 +72,7 @@ public class WhisperRecognitionService extends RecognitionService {
             Log.d(TAG,"StartListening, no language specified");
         }
 
-        checkRecordPermission(callback);
+        if (audioSource == null) checkRecordPermission(callback);
 
         initModel(callback, langCode);
 
@@ -106,12 +109,15 @@ public class WhisperRecognitionService extends RecognitionService {
 
         if (!mWhisper.isInProgress()) {
             HapticFeedback.vibrate(this);
+            mRecorder.setAudioSource(audioSource);
             startRecording();
             try {
                 callback.readyForSpeech(new Bundle());
             } catch (RemoteException e) {
                 throw new RuntimeException(e);
             }
+        } else {
+            closeQuietly(audioSource);
         }
 
 
@@ -213,6 +219,22 @@ public class WhisperRecognitionService extends RecognitionService {
         if (mWhisper != null) {
             mWhisper.unloadModel();
             mWhisper = null;
+        }
+    }
+
+    private static boolean isSupportedAudioSourceFormat(Intent intent) {
+        // Defaults as documented for RecognizerIntent.EXTRA_AUDIO_SOURCE
+        return intent.getIntExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT) == AudioFormat.ENCODING_PCM_16BIT
+                && intent.getIntExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, Recorder.SAMPLE_RATE_HZ) == Recorder.SAMPLE_RATE_HZ
+                && intent.getIntExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1) == 1;
+    }
+
+    private static void closeQuietly(ParcelFileDescriptor source) {
+        if (source == null) return;
+        try {
+            source.close();
+        } catch (IOException e) {
+            Log.w(TAG, "Closing audio source failed", e);
         }
     }
 
