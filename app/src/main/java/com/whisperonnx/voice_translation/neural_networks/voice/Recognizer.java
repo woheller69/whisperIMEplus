@@ -47,6 +47,8 @@ public class Recognizer extends NeuralNetworkApi {
     private boolean recognizing = false;
     private ArrayDeque<DataContainer> dataToRecognize = new ArrayDeque<>();
     private final Object lock = new Object();
+    // Set by destroy(): suppresses the callbacks of a running recognition and starts no new one
+    private volatile boolean destroyed = false;
 
     public static final Action ACTION_TRANSCRIBE = Action.TRANSCRIBE;
     public static final Action ACTION_TRANSLATE = Action.TRANSLATE;
@@ -187,7 +189,10 @@ public class Recognizer extends NeuralNetworkApi {
         new Thread(new Runnable() {
             @Override
             public void run() {
+                // Hold the lock while loading, so destroy() cannot run before the sessions exist
+                synchronized (lock) {
                 try {
+                    if (destroyed) return;
                     OrtSession.SessionOptions initSessionOptions = new OrtSession.SessionOptions();
                     initSessionOptions.registerCustomOpLibrary(OrtxPackage.getLibraryPath());
                     initSessionOptions.setCPUArenaAllocator(false);
@@ -240,6 +245,7 @@ public class Recognizer extends NeuralNetworkApi {
                 } catch (OrtException e) {
                     e.printStackTrace();
                     initListener.onError(new int[]{ErrorCodes.ERROR_LOADING_MODEL},0);
+                }
                 }
             }
         }).start();
@@ -570,7 +576,7 @@ public class Recognizer extends NeuralNetworkApi {
                 }
             }
         }
-        if (!dataToRecognize.isEmpty()){
+        if (!dataToRecognize.isEmpty() && !destroyed){
             recognize();
         }else {
             recognizing = false;
@@ -601,15 +607,25 @@ public class Recognizer extends NeuralNetworkApi {
         return correctedText;
     }
 
+    /**
+     * Releases the ONNX sessions. A running recognition is allowed to finish, but its result is
+     * discarded. The sessions are closed only after it has returned (it holds the lock), on a
+     * background thread so the caller (e.g. the main thread) is not blocked.
+     */
     public void destroy() {
-        try {
-            if (initSession != null) { initSession.close(); initSession = null; }
-            if (encoderSession != null) { encoderSession.close(); encoderSession = null; }
-            if (cacheInitSession != null) { cacheInitSession.close(); cacheInitSession = null; }
-            if (cacheInitBatchSession != null) { cacheInitBatchSession.close(); cacheInitBatchSession = null; }
-            if (decoderSession != null) { decoderSession.close(); decoderSession = null; }
-            if (detokenizerSession != null) { detokenizerSession.close(); detokenizerSession = null; }
-        } catch (OrtException ignored) {}
+        destroyed = true;
+        new Thread(() -> {
+            synchronized (lock) {
+                try {
+                    if (initSession != null) { initSession.close(); initSession = null; }
+                    if (encoderSession != null) { encoderSession.close(); encoderSession = null; }
+                    if (cacheInitSession != null) { cacheInitSession.close(); cacheInitSession = null; }
+                    if (cacheInitBatchSession != null) { cacheInitBatchSession.close(); cacheInitBatchSession = null; }
+                    if (decoderSession != null) { decoderSession.close(); decoderSession = null; }
+                    if (detokenizerSession != null) { detokenizerSession.close(); detokenizerSession = null; }
+                } catch (OrtException ignored) {}
+            }
+        }, "recognizer-destroy").start();
     }
 
     public int getLanguageID(String language){
@@ -650,18 +666,21 @@ public class Recognizer extends NeuralNetworkApi {
     }
 
     private void notifyResult(String text, String languageCode, double confidenceScore, boolean isFinal) {
+        if (destroyed) return;
         for (int i = 0; i < callbacks.size(); i++) {
             callbacks.get(i).onSpeechRecognizedResult(text, languageCode, confidenceScore, isFinal);
         }
     }
 
     private void notifyMultiResult(String text1, String languageCode1, double confidenceScore1, String text2, String languageCode2, double confidenceScore2) {
+        if (destroyed) return;
         for (int i = 0; i < multiCallbacks.size(); i++) {
             multiCallbacks.get(i).onSpeechRecognizedResult(text1, languageCode1, confidenceScore1, text2, languageCode2, confidenceScore2);
         }
     }
 
     private void notifyError(int[] reasons, long value) {
+        if (destroyed) return;
         for (int i = 0; i < callbacks.size(); i++) {
             callbacks.get(i).onError(reasons, value);
         }
