@@ -42,5 +42,9 @@
     <string name="lang2">Language 2</string>
     <string name="setting_bluetooth">Use Bluetooth devices</string>
     <string name="stop_button">Stop recording</string>
+    <string name="listening_waiting">● Listening (speak now) — %ds</string>
+    <string name="listening_active">● Listening — %ds</string>
+    <string name="listening_tap_to_stop">● Listening — %ds (tap mic to finish)</string>
+    <string name="transcribing">Transcribing…</string>
 
 </resources>

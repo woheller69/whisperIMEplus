@@ -14,6 +14,7 @@ import android.widget.AdapterView;
 import android.widget.CheckBox;
 import android.widget.ImageButton;
 import android.widget.Spinner;
+import android.widget.TextView;
 import android.widget.Toast;
 
 
@@ -208,14 +209,18 @@ public class SettingsActivity extends AppCompatActivity {
         });
 
         minSilence = findViewById(R.id.settings_min_silence);
+        TextView tvMinSilenceLabel = findViewById(R.id.tv_min_silence_label);
         float silence = sp.getInt("silenceDurationMs", 800);
+        if (silence > 5000) silence = 5000;
         minSilence.setValues(silence);
+        tvMinSilenceLabel.setText(getString(R.string.settings_minimum_silence) + ": " + (int) silence + " ms");
         minSilence.addOnChangeListener(new RangeSlider.OnChangeListener() {
             @Override
             public void onValueChange(@NonNull RangeSlider slider, float value, boolean fromUser) {
                 SharedPreferences.Editor editor = sp.edit();
                 editor.putInt("silenceDurationMs", (int) value);
                 editor.apply();
+                tvMinSilenceLabel.setText(getString(R.string.settings_minimum_silence) + ": " + (int) value + " ms");
             }
         });
 

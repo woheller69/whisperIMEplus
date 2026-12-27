@@ -8,6 +8,7 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.inputmethodservice.InputMethodService;
 
 import android.os.CountDownTimer;
@@ -50,12 +51,14 @@ public class WhisperInputMethodService extends InputMethodService {
     private Recorder mRecorder = null;
     private Whisper mWhisper = null;
     private ProgressBar processingBar = null;
+    private ProgressBar micLevelBar = null;
     private SharedPreferences sp = null;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Context mContext;
     private CountDownTimer countDownTimer;
     private static boolean translate = false;
     private boolean modeAuto = false;
+    private boolean speechDetected = false;
     private RelativeLayout layoutButtons;
 
     @Override
@@ -75,9 +78,8 @@ public class WhisperInputMethodService extends InputMethodService {
 
     @Override
     public void onStartInput(EditorInfo attribute, boolean restarting) {
-        if (attribute.inputType ==  EditorInfo.TYPE_NULL) {
-            Log.d(TAG, "Cancelling: onStartInput: inputType=" + attribute.inputType + ", package=" + attribute.packageName + ", fieldId=" + attribute.fieldId);
-            deinitModel();
+        if (attribute.inputType == EditorInfo.TYPE_NULL) {
+            Log.d(TAG, "Stopping recording (keeping model warm): onStartInput: inputType=" + attribute.inputType + ", package=" + attribute.packageName + ", fieldId=" + attribute.fieldId);
             if (mRecorder != null && mRecorder.isInProgress()) {
                 mRecorder.stop();
             }
@@ -140,9 +142,10 @@ public class WhisperInputMethodService extends InputMethodService {
         }
 
         processingBar = view.findViewById(R.id.processing_bar);
+        micLevelBar = view.findViewById(R.id.mic_level_bar);
         tvStatus = view.findViewById(R.id.tv_status);
         btnTranslate.setImageResource(translate ? R.drawable.ic_english_on_36dp : R.drawable.ic_english_off_36dp);
-        modeAuto = sp.getBoolean("imeModeAuto",false);
+        modeAuto = sp.getBoolean("imeModeAuto", false);
         btnModeAuto.setImageResource(modeAuto ? R.drawable.ic_auto_on_36dp : R.drawable.ic_auto_off_36dp);
         layoutButtons = view.findViewById(R.id.layout_buttons);
         checkRecordPermission();
@@ -153,44 +156,57 @@ public class WhisperInputMethodService extends InputMethodService {
             @Override
             public void onUpdateReceived(String message) {
                 if (message.equals(Recorder.MSG_RECORDING)) {
-                    handler.post(() -> btnRecord.setBackgroundResource(R.drawable.rounded_button_background_pressed));
+                    speechDetected = true;
+                    handler.post(() -> {
+                        btnRecord.setBackgroundResource(R.drawable.rounded_button_background_pressed);
+                        if (micLevelBar != null) micLevelBar.setVisibility(View.VISIBLE);
+                    });
                 } else if (message.equals(Recorder.MSG_RECORDING_DONE)) {
+                    speechDetected = false;
                     HapticFeedback.vibrate(mContext);
-                    handler.post(() -> btnRecord.setBackgroundResource(R.drawable.rounded_button_background));
-                    startTranscription();
-                } else if (message.equals(Recorder.MSG_RECORDING_ERROR)) {
-                    HapticFeedback.vibrate(mContext);
-                    if (countDownTimer!=null) { countDownTimer.cancel();}
                     handler.post(() -> {
                         btnRecord.setBackgroundResource(R.drawable.rounded_button_background);
+                        if (micLevelBar != null) {
+                            micLevelBar.setProgress(0);
+                            micLevelBar.setVisibility(View.GONE);
+                        }
+                    });
+                    startTranscription();
+                } else if (message.equals(Recorder.MSG_RECORDING_ERROR)) {
+                    speechDetected = false;
+                    HapticFeedback.vibrate(mContext);
+                    if (countDownTimer != null) { countDownTimer.cancel(); }
+                    handler.post(() -> {
+                        btnRecord.setBackgroundResource(R.drawable.rounded_button_background);
+                        if (micLevelBar != null) {
+                            micLevelBar.setProgress(0);
+                            micLevelBar.setVisibility(View.GONE);
+                        }
+                        tvStatus.setTextColor(0xFFF44336);
                         tvStatus.setText(getString(R.string.error_no_input));
                         tvStatus.setVisibility(View.VISIBLE);
+                        processingBar.setIndeterminate(false);
                         processingBar.setProgress(0);
                     });
                 }
             }
 
+            @Override
+            public void onAmplitude(float level) {
+                handler.post(() -> {
+                    if (micLevelBar != null && micLevelBar.getVisibility() == View.VISIBLE) {
+                        micLevelBar.setProgress(Math.max(0, Math.min(100, (int) (level * 100))));
+                    }
+                });
+            }
         });
 
         if (modeAuto) {
-            layoutButtons.setVisibility(View.GONE);
+            layoutButtons.setVisibility(View.VISIBLE);
             btnStop.setVisibility(View.VISIBLE);
             HapticFeedback.vibrate(this);
             startRecording();
-            handler.post(() -> processingBar.setProgress(100));
-            countDownTimer = new CountDownTimer(30000, 1000) {
-                @Override
-                public void onTick(long l) {
-                    handler.post(() -> processingBar.setProgress((int) (l / 300)));
-                }
-                @Override
-                public void onFinish() {}
-            };
-            countDownTimer.start();
-            handler.post(() -> {
-                tvStatus.setText("");
-                tvStatus.setVisibility(View.GONE);
-            });
+            startRecordingUi(true);
         }
 
         btnDel.setOnTouchListener(new View.OnTouchListener() {
@@ -234,35 +250,43 @@ public class WhisperInputMethodService extends InputMethodService {
         });
 
         btnRecord.setOnTouchListener((v, event) -> {
+            if (modeAuto) {
+                if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                    if (mRecorder != null && mRecorder.isInProgress()) {
+                        HapticFeedback.vibrate(this);
+                        mRecorder.requestStopVad();
+                    } else if (checkRecordPermission()) {
+                        if (mWhisper != null && !mWhisper.isInProgress()) {
+                            HapticFeedback.vibrate(this);
+                            startRecording();
+                            startRecordingUi(true);
+                        } else {
+                            handler.post(() -> {
+                                tvStatus.setTextColor(0xFFFFFFFF);
+                                tvStatus.setText(getString(R.string.please_wait));
+                                tvStatus.setVisibility(View.VISIBLE);
+                            });
+                        }
+                    }
+                }
+                return true;
+            }
             if (event.getAction() == MotionEvent.ACTION_DOWN) {
                 // Pressed
-                handler.post(() -> btnRecord.setBackgroundResource(R.drawable.rounded_button_background_pressed));
-                if (checkRecordPermission()){
-                    if (!mWhisper.isInProgress()) {
+                if (checkRecordPermission()) {
+                    if (mWhisper != null && !mWhisper.isInProgress()) {
                         HapticFeedback.vibrate(this);
                         startRecording();
-                        handler.post(() -> processingBar.setProgress(100));
-                        countDownTimer = new CountDownTimer(30000, 1000) {
-                            @Override
-                            public void onTick(long l) {
-                                handler.post(() -> processingBar.setProgress((int) (l / 300)));
-                            }
-                            @Override
-                            public void onFinish() {}
-                        };
-                        countDownTimer.start();
-                        handler.post(() -> {
-                            tvStatus.setText("");
-                            tvStatus.setVisibility(View.GONE);
-                        });
+                        startRecordingUi(false);
                     } else {
                         handler.post(() -> {
+                            tvStatus.setTextColor(0xFFFFFFFF);
                             tvStatus.setText(getString(R.string.please_wait));
                             tvStatus.setVisibility(View.VISIBLE);
                         });
                     }
                 }
-            } else if (event.getAction() == MotionEvent.ACTION_UP) {
+            } else if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_CANCEL) {
                 // Released
                 handler.post(() -> btnRecord.setBackgroundResource(R.drawable.rounded_button_background));
                 if (mRecorder != null && mRecorder.isInProgress()) {
@@ -295,7 +319,7 @@ public class WhisperInputMethodService extends InputMethodService {
             SharedPreferences.Editor editor = sp.edit();
             editor.putBoolean("imeModeAuto", modeAuto);
             editor.apply();
-            layoutButtons.setVisibility(modeAuto ? View.GONE : View.VISIBLE);
+            layoutButtons.setVisibility(View.VISIBLE);
             btnStop.setVisibility(modeAuto ? View.VISIBLE : View.GONE);
             btnModeAuto.setImageResource(modeAuto ? R.drawable.ic_auto_on_36dp : R.drawable.ic_auto_off_36dp);
             switchToPreviousInputMethod();
@@ -325,8 +349,59 @@ public class WhisperInputMethodService extends InputMethodService {
     }
 
     private void startRecording() {
+        speechDetected = false;
         if (modeAuto) mRecorder.initVad();
         mRecorder.start();
+    }
+
+    private void startRecordingUi(boolean auto) {
+        if (countDownTimer != null) {
+            countDownTimer.cancel();
+        }
+        handler.post(() -> {
+            btnRecord.setBackgroundResource(R.drawable.rounded_button_background_pressed);
+            if (micLevelBar != null) {
+                micLevelBar.setProgress(0);
+                micLevelBar.setVisibility(View.VISIBLE);
+            }
+            processingBar.setIndeterminate(false);
+            processingBar.setMax(300);
+            processingBar.setProgress(300);
+            tvStatus.setVisibility(View.VISIBLE);
+            updateCountdownUi(30000L, speechDetected, auto);
+        });
+        countDownTimer = new CountDownTimer(30000, 100) {
+            @Override
+            public void onTick(long millisLeft) {
+                handler.post(() -> updateCountdownUi(millisLeft, speechDetected, auto));
+            }
+
+            @Override
+            public void onFinish() {}
+        };
+        countDownTimer.start();
+    }
+
+    private void updateCountdownUi(long millisLeft, boolean detected, boolean auto) {
+        int progress = (int) Math.max(0, Math.min(300, millisLeft / 100));
+        int secondsLeft = Math.max(1, (int) Math.ceil(millisLeft / 1000.0));
+        int color;
+        if (secondsLeft > 10) {
+            color = 0xFF4CAF50;
+        } else if (secondsLeft > 5) {
+            color = 0xFFFFA000;
+        } else {
+            color = 0xFFF44336;
+        }
+        processingBar.setProgress(progress);
+        processingBar.setProgressTintList(ColorStateList.valueOf(color));
+        tvStatus.setTextColor(color);
+        if (auto) {
+            tvStatus.setText(getString(detected ? R.string.listening_tap_to_stop : R.string.listening_waiting, secondsLeft));
+        } else {
+            tvStatus.setText(getString(R.string.listening_active, secondsLeft));
+        }
+        tvStatus.setVisibility(View.VISIBLE);
     }
 
     // Model initialization
@@ -341,8 +416,14 @@ public class WhisperInputMethodService extends InputMethodService {
 
             @Override
             public void onResultReceived(WhisperResult whisperResult) {
-                handler.post(() -> processingBar.setIndeterminate(false));
                 handler.post(() -> {
+                    processingBar.setIndeterminate(false);
+                    processingBar.setProgress(0);
+                    if (micLevelBar != null) {
+                        micLevelBar.setProgress(0);
+                        micLevelBar.setVisibility(View.GONE);
+                    }
+                    btnRecord.setBackgroundResource(R.drawable.rounded_button_background);
                     tvStatus.setText("");
                     tvStatus.setVisibility(View.GONE);
                 });
@@ -360,10 +441,21 @@ public class WhisperInputMethodService extends InputMethodService {
     }
 
     private void startTranscription() {
-        if (countDownTimer!=null) { countDownTimer.cancel();}
-        handler.post(() -> processingBar.setProgress(0));
-        handler.post(() -> processingBar.setIndeterminate(true));
-        if (mWhisper!=null){
+        if (countDownTimer != null) { countDownTimer.cancel(); }
+        handler.post(() -> {
+            if (micLevelBar != null) {
+                micLevelBar.setProgress(0);
+                micLevelBar.setVisibility(View.GONE);
+            }
+            btnRecord.setBackgroundResource(R.drawable.rounded_button_background);
+            tvStatus.setTextColor(0xFFFFFFFF);
+            tvStatus.setText(getString(R.string.transcribing));
+            tvStatus.setVisibility(View.VISIBLE);
+            processingBar.setProgress(0);
+            processingBar.setProgressTintList(ColorStateList.valueOf(ContextCompat.getColor(this, R.color.colorAccent)));
+            processingBar.setIndeterminate(true);
+        });
+        if (mWhisper != null) {
             if (translate) mWhisper.setAction(ACTION_TRANSLATE);
             else mWhisper.setAction(ACTION_TRANSCRIBE);
 

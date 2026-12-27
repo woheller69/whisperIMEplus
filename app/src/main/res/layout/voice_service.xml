@@ -10,11 +10,25 @@
     <ProgressBar
         android:id="@+id/processing_bar"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="10dp"
+        android:scaleY="2.5"
+        android:max="300"
         android:indeterminate="false"
         android:progressTint="@color/colorAccent"
         android:progressBackgroundTint="@color/lightGrey"
         android:indeterminateTint="@color/colorAccent"
+        style="?android:attr/progressBarStyleHorizontal"/>
+
+    <ProgressBar
+        android:id="@+id/mic_level_bar"
+        android:layout_width="match_parent"
+        android:layout_height="6dp"
+        android:layout_marginTop="4dp"
+        android:max="100"
+        android:progress="0"
+        android:visibility="gone"
+        android:progressTint="#4CAF50"
+        android:progressBackgroundTint="#444444"
         style="?android:attr/progressBarStyleHorizontal"/>
 
     <RelativeLayout
@@ -95,8 +109,10 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:paddingHorizontal="10dp"
-        android:textSize="20dp"
-        android:textColor="@android:color/holo_red_dark" />
+        android:paddingVertical="4dp"
+        android:textSize="16sp"
+        android:textStyle="bold"
+        android:textColor="#FFFFFF" />
     <RelativeLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"

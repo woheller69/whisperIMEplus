@@ -171,71 +171,98 @@ public class Recognizer extends NeuralNetworkApi {
     private OrtSession decoderSession;
     private OrtSession detokenizerSession;
     private OrtEnvironment onnxEnv;
+    private String cacheInitBatchPath;
+    private boolean useArenaOptimizations;
+    private boolean useMergedBaseModel;
 
 
     public Recognizer(Context context, final boolean returnResultOnlyAtTheEnd, final NeuralNetworkApi.InitListener initListener) {
         //onnxEnv = OrtEnvironment.getEnvironment(OrtLoggingLevel.ORT_LOGGING_LEVEL_VERBOSE);
         onnxEnv = OrtEnvironment.getEnvironment();
 
-        String modelInitPath = context.getExternalFilesDir(null).getPath() + "/Whisper_initializer.onnx";
-        String encoderPath = context.getExternalFilesDir(null).getPath() + "/Whisper_encoder.onnx";
-        String decoderPath = context.getExternalFilesDir(null).getPath() + "/Whisper_decoder.onnx";
-        String cacheInitPath = context.getExternalFilesDir(null).getPath() + "/Whisper_cache_initializer.onnx";
-        String cacheInitBatchPath = context.getExternalFilesDir(null).getPath() + "/Whisper_cache_initializer_batch.onnx";
-        String detokenizerPath = context.getExternalFilesDir(null).getPath() + "/Whisper_detokenizer.onnx";
+        java.io.File internalDir = context.getFilesDir();
+        java.io.File modelDir = new java.io.File(internalDir, "Whisper_initializer.onnx").isFile()
+                ? internalDir
+                : context.getExternalFilesDir(null);
+        String modelInitPath = modelDir.getPath() + "/Whisper_initializer.onnx";
+        String baseEncoderPath = modelDir.getPath() + "/Whisper_base_encoder.onnx";
+        String baseDecoderMergedPath = modelDir.getPath() + "/Whisper_base_decoder_merged.onnx";
+        useMergedBaseModel = new java.io.File(baseEncoderPath).isFile()
+                && new java.io.File(baseDecoderMergedPath).isFile();
+        String encoderPath = useMergedBaseModel ? baseEncoderPath : modelDir.getPath() + "/Whisper_encoder.onnx";
+        String decoderPath = useMergedBaseModel ? baseDecoderMergedPath : modelDir.getPath() + "/Whisper_decoder.onnx";
+        String cacheInitPath = modelDir.getPath() + "/Whisper_cache_initializer.onnx";
+        cacheInitBatchPath = modelDir.getPath() + "/Whisper_cache_initializer_batch.onnx";
+        String detokenizerPath = modelDir.getPath() + "/Whisper_detokenizer.onnx";
 
         new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    OrtSession.SessionOptions initSessionOptions = new OrtSession.SessionOptions();
-                    initSessionOptions.registerCustomOpLibrary(OrtxPackage.getLibraryPath());
-                    initSessionOptions.setCPUArenaAllocator(false);
-                    initSessionOptions.setMemoryPatternOptimization(false);
-                    initSessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
-                    initSession = onnxEnv.createSession(modelInitPath, initSessionOptions);
-
-                    OrtSession.SessionOptions encoderSessionOptions = new OrtSession.SessionOptions();
-                    encoderSessionOptions.registerCustomOpLibrary(OrtxPackage.getLibraryPath());
-
+                    long initStartMs = SystemClock.elapsedRealtime();
                     ActivityManager actManager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
                     ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();
                     actManager.getMemoryInfo(memInfo);
                     long totalMemory = memInfo.totalMem / 1000000L;
+                    useArenaOptimizations = totalMemory > 6000;
 
-                    if(totalMemory <= 7000){
-                        encoderSessionOptions.setCPUArenaAllocator(false);
-                        encoderSessionOptions.setMemoryPatternOptimization(false);
-                    }else {
-                        encoderSessionOptions.setCPUArenaAllocator(true);
-                        encoderSessionOptions.setMemoryPatternOptimization(true);
-                    }
+                    OrtSession.SessionOptions initSessionOptions = new OrtSession.SessionOptions();
+                    initSessionOptions.registerCustomOpLibrary(OrtxPackage.getLibraryPath());
+                    initSessionOptions.setCPUArenaAllocator(false);
+                    initSessionOptions.setMemoryPatternOptimization(false);
+                    initSessionOptions.setIntraOpNumThreads(2);
+                    initSessionOptions.setInterOpNumThreads(1);
+                    initSessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT);
+                    initSession = onnxEnv.createSession(modelInitPath, initSessionOptions);
+
+                    OrtSession.SessionOptions encoderSessionOptions = new OrtSession.SessionOptions();
+                    encoderSessionOptions.registerCustomOpLibrary(OrtxPackage.getLibraryPath());
+                    encoderSessionOptions.setCPUArenaAllocator(useArenaOptimizations);
+                    encoderSessionOptions.setMemoryPatternOptimization(useArenaOptimizations);
+                    encoderSessionOptions.setIntraOpNumThreads(4);
+                    encoderSessionOptions.setInterOpNumThreads(1);
                     encoderSessionOptions.setSymbolicDimensionValue("batch_size", 1);
-                    encoderSessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
+                    encoderSessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                    boolean xnnEnc = enableXnnpack(encoderSessionOptions, 4, "encoder");
                     encoderSession = onnxEnv.createSession(encoderPath, encoderSessionOptions);
 
-                    OrtSession.SessionOptions cacheSessionOptions = new OrtSession.SessionOptions();
-                    cacheSessionOptions.registerCustomOpLibrary(OrtxPackage.getLibraryPath());
-                    cacheSessionOptions.setCPUArenaAllocator(false);
-                    cacheSessionOptions.setMemoryPatternOptimization(false);
-                    cacheSessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
-                    cacheInitSession = onnxEnv.createSession(cacheInitPath, cacheSessionOptions);
-                    cacheInitBatchSession = onnxEnv.createSession(cacheInitBatchPath, cacheSessionOptions);
+                    boolean xnnCache = false;
+                    if (useMergedBaseModel) {
+                        cacheInitSession = null;
+                        cacheInitBatchSession = null;
+                    } else {
+                        OrtSession.SessionOptions cacheSessionOptions = new OrtSession.SessionOptions();
+                        cacheSessionOptions.registerCustomOpLibrary(OrtxPackage.getLibraryPath());
+                        cacheSessionOptions.setCPUArenaAllocator(useArenaOptimizations);
+                        cacheSessionOptions.setMemoryPatternOptimization(useArenaOptimizations);
+                        cacheSessionOptions.setIntraOpNumThreads(4);
+                        cacheSessionOptions.setInterOpNumThreads(1);
+                        cacheSessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                        xnnCache = enableXnnpack(cacheSessionOptions, 4, "cacheInit");
+                        cacheInitSession = onnxEnv.createSession(cacheInitPath, cacheSessionOptions);
+                        cacheInitBatchSession = null;
+                    }
 
                     OrtSession.SessionOptions decoderSessionOptions = new OrtSession.SessionOptions();
                     decoderSessionOptions.registerCustomOpLibrary(OrtxPackage.getLibraryPath());
-                    decoderSessionOptions.setCPUArenaAllocator(false);
-                    decoderSessionOptions.setMemoryPatternOptimization(false);
-                    decoderSessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
+                    decoderSessionOptions.setCPUArenaAllocator(useArenaOptimizations);
+                    decoderSessionOptions.setMemoryPatternOptimization(useArenaOptimizations);
+                    decoderSessionOptions.setIntraOpNumThreads(4);
+                    decoderSessionOptions.setInterOpNumThreads(1);
+                    decoderSessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                    boolean xnnDec = enableXnnpack(decoderSessionOptions, 4, "decoder");
                     decoderSession = onnxEnv.createSession(decoderPath, decoderSessionOptions);
 
                     OrtSession.SessionOptions detokenizerSessionOptions = new OrtSession.SessionOptions();
                     detokenizerSessionOptions.registerCustomOpLibrary(OrtxPackage.getLibraryPath());
                     detokenizerSessionOptions.setCPUArenaAllocator(false);
                     detokenizerSessionOptions.setMemoryPatternOptimization(false);
-                    //detokenizerSessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
+                    detokenizerSessionOptions.setIntraOpNumThreads(2);
+                    detokenizerSessionOptions.setInterOpNumThreads(1);
+                    detokenizerSessionOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT);
                     detokenizerSession = onnxEnv.createSession(detokenizerPath, detokenizerSessionOptions);
 
+                    Log.i("performance", "RECOGNIZER INIT DONE IN: " + (SystemClock.elapsedRealtime() - initStartMs) + "ms (model=" + (useMergedBaseModel ? "whisper-base" : "whisper-small") + ", arena=" + useArenaOptimizations + ", ramMB=" + totalMemory + ", xnnpack=" + xnnEnc + "/" + xnnCache + "/" + xnnDec + ")");
                     initListener.onInitializationFinished();
                 } catch (OrtException e) {
                     e.printStackTrace();
@@ -290,8 +317,13 @@ public class Recognizer extends NeuralNetworkApi {
     private void recognize() {
         recognizing = true;
         DataContainer data = dataToRecognize.pollFirst();
-        if (initSession != null && encoderSession != null && cacheInitSession != null && decoderSession != null && detokenizerSession != null) {
-            if (data != null) {
+        boolean ready = useMergedBaseModel
+                ? (initSession != null && encoderSession != null && decoderSession != null && detokenizerSession != null)
+                : (initSession != null && encoderSession != null && cacheInitSession != null && decoderSession != null && detokenizerSession != null);
+        if (ready && data != null) {
+            if (useMergedBaseModel) {
+                recognizeMergedBase(data);
+            } else {
                 //we convert data in un audioTensor and start the transcription
                 try {
                     FloatBuffer floatAudioDataBuffer = FloatBuffer.wrap(data.data);
@@ -319,7 +351,8 @@ public class Recognizer extends NeuralNetworkApi {
                     inputs.put("input_features", outputInit);
                     OrtSession.Result outputs = encoderSession.run(inputs);
                     OnnxTensor outputEncoder = (OnnxTensor) outputs.get(0);
-                    //Log.i("performance", "Encoder done in: " + (SystemClock.elapsedRealtime() - startTimeInMs) + "ms");
+                    long encoderDoneMs = SystemClock.elapsedRealtime();
+                    Log.i("performance", "Encoder done in: " + (encoderDoneMs - startTimeInMs) + "ms");
 
                     //execution of decoder
                     final int eos = 50257;
@@ -363,6 +396,16 @@ public class Recognizer extends NeuralNetworkApi {
                         //Log.i("performance", "Encoder batch creation done in: " + (System.currentTimeMillis()-timeInner) + "ms");
 
                         try {
+                            if (cacheInitBatchSession == null) {
+                                OrtSession.SessionOptions batchCacheOptions = new OrtSession.SessionOptions();
+                                batchCacheOptions.registerCustomOpLibrary(OrtxPackage.getLibraryPath());
+                                batchCacheOptions.setCPUArenaAllocator(useArenaOptimizations);
+                                batchCacheOptions.setMemoryPatternOptimization(useArenaOptimizations);
+                                batchCacheOptions.setIntraOpNumThreads(4);
+                                batchCacheOptions.setInterOpNumThreads(1);
+                                batchCacheOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                                cacheInitBatchSession = onnxEnv.createSession(cacheInitBatchPath, batchCacheOptions);
+                            }
                             initInput.put("encoder_hidden_states", outputEncoderBatched);
                             time = System.currentTimeMillis();
                             initResult = cacheInitBatchSession.run(initInput);
@@ -498,6 +541,7 @@ public class Recognizer extends NeuralNetworkApi {
 
                         j++;
                     }
+                    Log.i("performance", "Decoder done in: " + (SystemClock.elapsedRealtime() - encoderDoneMs) + "ms (" + (j - 1) + " steps)");
 
                     if(batchSize == 2) {
                         //we normalize the scores based on the number of tokens of the respective sequence
@@ -577,6 +621,181 @@ public class Recognizer extends NeuralNetworkApi {
         }
     }
 
+    private void recognizeMergedBase(DataContainer data) {
+        final int eos = 50257;
+        final int numLayers = 6;
+        final int numHeads = 8;
+        final int headDim = 64;
+
+        OnnxTensor audioTensor = null;
+        OrtSession.Result outputsInit = null;
+        OrtSession.Result outputs = null;
+        OnnxTensor emptyPastTensor = null;
+        OnnxTensor boolFalse = null;
+        OnnxTensor boolTrue = null;
+        OrtSession.Result firstResult = null;
+        OrtSession.Result currentResult = null;
+        OrtSession.Result detokenizerOutputs = null;
+        OnnxTensor seqTensor = null;
+
+        try {
+            long startTimeInMs = SystemClock.elapsedRealtime();
+            FloatBuffer floatAudioDataBuffer = FloatBuffer.wrap(data.data);
+            audioTensor = OnnxTensor.createTensor(onnxEnv, floatAudioDataBuffer, TensorUtils.tensorShape(1L, (long) data.data.length));
+
+            int maxTokens = (data.data.length / 16000) * MAX_TOKENS_PER_SECOND;
+            if (maxTokens > MAX_TOKENS) {
+                maxTokens = MAX_TOKENS;
+            }
+
+            Map<String, OnnxTensor> initInputs = new LinkedHashMap<>();
+            initInputs.put("audio_pcm", audioTensor);
+            outputsInit = initSession.run(initInputs);
+            OnnxTensor outputInit = (OnnxTensor) outputsInit.get(0);
+
+            Map<String, OnnxTensor> encoderInputs = new LinkedHashMap<>();
+            encoderInputs.put("input_features", outputInit);
+            outputs = encoderSession.run(encoderInputs);
+            OnnxTensor outputEncoder = (OnnxTensor) outputs.get(0);
+            long encoderDoneMs = SystemClock.elapsedRealtime();
+            Log.i("performance", "Encoder done in: " + (encoderDoneMs - startTimeInMs) + "ms");
+
+            emptyPastTensor = TensorUtils.createFloatTensorWithSingleValue(onnxEnv, 0, new long[]{1, numHeads, 0, headDim});
+            boolFalse = TensorUtils.convertBooleanToTensor(onnxEnv, false);
+            boolTrue = TensorUtils.convertBooleanToTensor(onnxEnv, true);
+
+            String language = data.languageCode;
+            int languageID = getLanguageID(language);
+            int actionToken = (data.action == ACTION_TRANSLATE) ? TRANSLATE_TOKEN_ID : TRANSCRIBE_TOKEN_ID;
+
+            ArrayList<Integer> completeOutput = new ArrayList<>();
+            int max;
+            int steps = 0;
+
+            if (languageID == -1) {
+                OnnxTensor startTensor = TensorUtils.convertIntArrayToTensor(onnxEnv, new int[]{START_TOKEN_ID});
+                Map<String, OnnxTensor> decoderInput = new HashMap<>();
+                decoderInput.put("input_ids", startTensor);
+                decoderInput.put("encoder_hidden_states", outputEncoder);
+                decoderInput.put("use_cache_branch", boolFalse);
+                for (int i = 0; i < numLayers; i++) {
+                    decoderInput.put("past_key_values." + i + ".decoder.key", emptyPastTensor);
+                    decoderInput.put("past_key_values." + i + ".decoder.value", emptyPastTensor);
+                    decoderInput.put("past_key_values." + i + ".encoder.key", emptyPastTensor);
+                    decoderInput.put("past_key_values." + i + ".encoder.value", emptyPastTensor);
+                }
+                firstResult = decoderSession.run(decoderInput);
+                startTensor.close();
+                steps++;
+
+                float[][][] firstLogits = (float[][][]) ((OnnxTensor) firstResult.get("logits").get()).getValue();
+                int detectedLangToken = Utils.getIndexOfLargest(firstLogits[0][0]);
+                completeOutput.add(detectedLangToken);
+                language = getLanguageCode(new int[]{detectedLangToken});
+
+                OnnxTensor promptTail = TensorUtils.convertIntArrayToTensor(onnxEnv, new int[]{detectedLangToken, actionToken, NO_TIMESTAMPS_TOKEN_ID});
+                Map<String, OnnxTensor> tailInput = new HashMap<>();
+                tailInput.put("input_ids", promptTail);
+                tailInput.put("encoder_hidden_states", outputEncoder);
+                tailInput.put("use_cache_branch", boolTrue);
+                for (int i = 0; i < numLayers; i++) {
+                    tailInput.put("past_key_values." + i + ".decoder.key", (OnnxTensor) firstResult.get("present." + i + ".decoder.key").get());
+                    tailInput.put("past_key_values." + i + ".decoder.value", (OnnxTensor) firstResult.get("present." + i + ".decoder.value").get());
+                    tailInput.put("past_key_values." + i + ".encoder.key", (OnnxTensor) firstResult.get("present." + i + ".encoder.key").get());
+                    tailInput.put("past_key_values." + i + ".encoder.value", (OnnxTensor) firstResult.get("present." + i + ".encoder.value").get());
+                }
+                currentResult = decoderSession.run(tailInput);
+                promptTail.close();
+                steps++;
+
+                float[][][] tailLogits = (float[][][]) ((OnnxTensor) currentResult.get("logits").get()).getValue();
+                max = Utils.getIndexOfLargest(tailLogits[0][tailLogits[0].length - 1]);
+            } else {
+                int[] promptIds = new int[]{START_TOKEN_ID, languageID, actionToken, NO_TIMESTAMPS_TOKEN_ID};
+                OnnxTensor promptTensor = TensorUtils.convertIntArrayToTensor(onnxEnv, promptIds);
+                Map<String, OnnxTensor> decoderInput = new HashMap<>();
+                decoderInput.put("input_ids", promptTensor);
+                decoderInput.put("encoder_hidden_states", outputEncoder);
+                decoderInput.put("use_cache_branch", boolFalse);
+                for (int i = 0; i < numLayers; i++) {
+                    decoderInput.put("past_key_values." + i + ".decoder.key", emptyPastTensor);
+                    decoderInput.put("past_key_values." + i + ".decoder.value", emptyPastTensor);
+                    decoderInput.put("past_key_values." + i + ".encoder.key", emptyPastTensor);
+                    decoderInput.put("past_key_values." + i + ".encoder.value", emptyPastTensor);
+                }
+                firstResult = decoderSession.run(decoderInput);
+                currentResult = firstResult;
+                promptTensor.close();
+                steps++;
+
+                float[][][] firstLogits = (float[][][]) ((OnnxTensor) firstResult.get("logits").get()).getValue();
+                max = Utils.getIndexOfLargest(firstLogits[0][firstLogits[0].length - 1]);
+            }
+
+            if (max != eos) {
+                completeOutput.add(max);
+            }
+
+            while (max != eos && steps < maxTokens) {
+                OnnxTensor inputIDsTensor = TensorUtils.convertIntArrayToTensor(onnxEnv, new int[]{max});
+                Map<String, OnnxTensor> decoderInput = new HashMap<>();
+                decoderInput.put("input_ids", inputIDsTensor);
+                decoderInput.put("encoder_hidden_states", outputEncoder);
+                decoderInput.put("use_cache_branch", boolTrue);
+                for (int i = 0; i < numLayers; i++) {
+                    decoderInput.put("past_key_values." + i + ".decoder.key", (OnnxTensor) currentResult.get("present." + i + ".decoder.key").get());
+                    decoderInput.put("past_key_values." + i + ".decoder.value", (OnnxTensor) currentResult.get("present." + i + ".decoder.value").get());
+                    decoderInput.put("past_key_values." + i + ".encoder.key", (OnnxTensor) firstResult.get("present." + i + ".encoder.key").get());
+                    decoderInput.put("past_key_values." + i + ".encoder.value", (OnnxTensor) firstResult.get("present." + i + ".encoder.value").get());
+                }
+                OrtSession.Result nextResult = decoderSession.run(decoderInput);
+                inputIDsTensor.close();
+
+                if (currentResult != firstResult && currentResult != null) {
+                    currentResult.close();
+                }
+                currentResult = nextResult;
+                steps++;
+
+                float[][][] value = (float[][][]) ((OnnxTensor) currentResult.get("logits").get()).getValue();
+                max = Utils.getIndexOfLargest(value[0][0]);
+                if (max != eos) {
+                    completeOutput.add(max);
+                }
+            }
+
+            Log.i("performance", "Decoder done in: " + (SystemClock.elapsedRealtime() - encoderDoneMs) + "ms (" + steps + " steps)");
+
+            String finalText = UNDEFINED_TEXT;
+            if (steps < maxTokens && !completeOutput.isEmpty()) {
+                int[] sequences = completeOutput.stream().mapToInt(i -> i).toArray();
+                seqTensor = TensorUtils.createInt32Tensor(onnxEnv, sequences, new long[]{1, 1, sequences.length});
+                Map<String, OnnxTensor> detokenizerInputs = new LinkedHashMap<>();
+                detokenizerInputs.put("sequences", seqTensor);
+                detokenizerOutputs = this.detokenizerSession.run(detokenizerInputs);
+                Object finalTextResult = detokenizerOutputs.get(0).getValue();
+                finalText = ((String[][]) finalTextResult)[0][0];
+            }
+
+            Log.i("performance", "SPEECH RECOGNITION DONE IN: " + (SystemClock.elapsedRealtime() - startTimeInMs) + "ms");
+            notifyResult(correctText(finalText), language, 0.0, true);
+        } catch (OrtException e) {
+            e.printStackTrace();
+            notifyError(new int[]{ErrorCodes.ERROR_EXECUTING_MODEL}, 0);
+        } finally {
+            if (detokenizerOutputs != null) detokenizerOutputs.close();
+            if (seqTensor != null) seqTensor.close();
+            if (currentResult != null && currentResult != firstResult) currentResult.close();
+            if (firstResult != null) firstResult.close();
+            if (emptyPastTensor != null) emptyPastTensor.close();
+            if (boolFalse != null) boolFalse.close();
+            if (boolTrue != null) boolTrue.close();
+            if (outputs != null) outputs.close();
+            if (outputsInit != null) outputsInit.close();
+            if (audioTensor != null) audioTensor.close();
+        }
+    }
+
     private String correctText(String text){
         String correctedText = text;
 
@@ -598,7 +817,22 @@ public class Recognizer extends NeuralNetworkApi {
             //if the correctedText contains a "..." we remove it
             correctedText = correctedText.replace("...", "");
         }
+        correctedText = com.whisperonnx.asr.PunctuationPostProcessor.apply(correctedText);
         return correctedText;
+    }
+
+    private boolean enableXnnpack(OrtSession.SessionOptions options, int threads, String label) {
+        try {
+            options.addConfigEntry("session.intra_op.allow_spinning", "0");
+            Map<String, String> xnnpackOpts = new HashMap<>();
+            xnnpackOpts.put("intra_op_num_threads", String.valueOf(threads));
+            options.addXnnpack(xnnpackOpts);
+            Log.i("performance", "XNNPACK enabled for " + label + " (threads=" + threads + ")");
+            return true;
+        } catch (OrtException e) {
+            Log.w("performance", "XNNPACK unavailable for " + label + ": " + e.getMessage());
+            return false;
+        }
     }
 
     public void destroy() {

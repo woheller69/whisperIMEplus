@@ -45,22 +45,32 @@ public class Whisper {
         mContext = context;
 
         //check if model is installed
-        File sdcardDataFolder = mContext.getExternalFilesDir(null);
+        File internalFolder = mContext.getFilesDir();
+        File sdcardDataFolder = new File(internalFolder, "Whisper_initializer.onnx").isFile()
+                ? internalFolder
+                : mContext.getExternalFilesDir(null);
 
         if (sdcardDataFolder != null && !sdcardDataFolder.exists() && !sdcardDataFolder.mkdirs()) {
             Log.e(TAG, "Failed to make directory: " + sdcardDataFolder);
             return;
         }
 
+        boolean hasMergedBase = new File(sdcardDataFolder, "Whisper_initializer.onnx").isFile()
+                && new File(sdcardDataFolder, "Whisper_detokenizer.onnx").isFile()
+                && new File(sdcardDataFolder, "Whisper_base_encoder.onnx").isFile()
+                && new File(sdcardDataFolder, "Whisper_base_decoder_merged.onnx").isFile();
+
         File[] files = sdcardDataFolder.listFiles();
 
         int fileCount = 0;
-        for (File file : files) {
-            if (file.isFile()) {
-                fileCount++;
+        if (files != null) {
+            for (File file : files) {
+                if (file.isFile() && file.getName().endsWith(".onnx")) {
+                    fileCount++;
+                }
             }
         }
-        if (fileCount != 6) { //install model
+        if (!hasMergedBase && fileCount != 6) { //install model
             Intent intent = new Intent(mContext, SetupActivity.class);
             intent.addFlags(FLAG_ACTIVITY_NEW_TASK);
             mContext.startActivity(intent);
