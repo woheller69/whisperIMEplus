@@ -32,6 +32,7 @@ public class Recorder {
 
     public interface RecorderListener {
         void onUpdateReceived(String message);
+        default void onAmplitude(float level) {}
     }
 
     private static final String TAG = "Recorder";
@@ -129,6 +130,11 @@ public class Recorder {
             mListener.onUpdateReceived(message);
     }
 
+    private void sendAmplitude(float level) {
+        if (mListener != null)
+            mListener.onAmplitude(level);
+    }
+
 
     private void recordLoop() {
         while (true) {
@@ -202,6 +208,7 @@ public class Recorder {
 
         boolean isSpeech;
         boolean isRecording = false;
+        int frameCount = 0;
         byte[] vadAudioBuffer = new byte[VAD_FRAME_SIZE * 2];  // One frame at 16-bit (480 samples × 2 bytes)
 
         while (mInProgress.get() && totalBytesRead < bytesForThirtySeconds) { // Save all bytes read up to 30 seconds
@@ -209,6 +216,18 @@ public class Recorder {
             if (bytesRead > 0) {
                 outputBuffer.write(audioData, 0, bytesRead);
                 totalBytesRead += bytesRead;
+                frameCount++;
+                if (frameCount % 2 == 0) {
+                    double sumSq = 0.0;
+                    int sampleCount = bytesRead / 2;
+                    for (int i = 0; i + 1 < bytesRead; i += 2) {
+                        short sample = (short) ((audioData[i] & 0xFF) | (audioData[i + 1] << 8));
+                        sumSq += (double) sample * sample;
+                    }
+                    double rms = sampleCount > 0 ? Math.sqrt(sumSq / sampleCount) : 0.0;
+                    float level = Math.min(1.0f, (float) (rms / 6000.0));
+                    sendAmplitude(level);
+                }
             } else {
                 Log.d(TAG, "AudioRecord error, bytes read: " + bytesRead);
                 break;

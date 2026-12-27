@@ -164,6 +164,7 @@
                 />
 
             <TextView
+                android:id="@+id/tv_min_silence_label"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
@@ -177,7 +178,7 @@
                 android:layout_height="8sp"
                 android:gravity="center_vertical"
                 android:valueFrom = "0"
-                android:valueTo = "3000"
+                android:valueTo = "5000"
                 android:stepSize = "100"
                 />
             <LinearLayout
